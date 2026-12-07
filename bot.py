@@ -36,6 +36,9 @@ log = logging.getLogger("bot")
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "90"))       # soniya
 REQUEST_DELAY = float(os.getenv("REQUEST_DELAY", "3"))         # so'rovlar orasidagi pauza
+MIN_GAP = float(os.getenv("MIN_GAP", "5"))                     # saytga so'rovlar orasidagi eng kam pauza
+BLOCK_PAUSE = int(os.getenv("BLOCK_PAUSE", "600"))             # bloklansa necha soniya kutish
+blocked_until: datetime | None = None
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or 0)
 TZ = ZoneInfo("Asia/Tashkent")
 
@@ -273,6 +276,9 @@ def _departure_dt(s: dict) -> datetime | None:
 
 
 async def check_all(context: ContextTypes.DEFAULT_TYPE) -> None:
+    global blocked_until
+    if blocked_until and datetime.now(TZ) < blocked_until:
+        return  # sayt bloklagan, kutyapmiz
     subs = storage.all_subs()
     if not subs:
         return
@@ -294,15 +300,26 @@ async def check_all(context: ContextTypes.DEFAULT_TYPE) -> None:
     for s in subs:
         groups[(s["from_code"], s["to_code"], s["date"])].append(s)
 
-    for (frm, to, date), group in groups.items():
+    # So'rovlarni CHECK_INTERVAL davomida teng taqsimlash (lekin MIN_GAP dan tez emas)
+    gap = max(MIN_GAP, REQUEST_DELAY, CHECK_INTERVAL * 0.8 / max(len(groups), 1))
+
+    for n, ((frm, to, date), group) in enumerate(groups.items()):
+        if n > 0:
+            await asyncio.sleep(gap)
         try:
             trains = await api.get_trains(frm, to, date)
         except BlockedError as e:
-            log.warning("Sayt vaqtincha blokladi: %s — bu siklni to'xtatamiz", e)
+            blocked_until = datetime.now(TZ) + timedelta(seconds=BLOCK_PAUSE)
+            log.warning("Sayt blokladi: %s — %s gacha to'xtatildi", e, blocked_until.strftime("%H:%M"))
+            if ADMIN_ID:
+                try:
+                    await context.bot.send_message(
+                        ADMIN_ID, f"⚠️ Sayt botni vaqtincha blokladi. {BLOCK_PAUSE // 60} daqiqa kutamiz.")
+                except Exception:
+                    pass
             return
-        except (ApiError, Exception) as e:
+        except Exception as e:
             log.warning("Tekshirishda xato %s→%s %s: %s", frm, to, date, e)
-            await asyncio.sleep(REQUEST_DELAY)
             continue
 
         by_key = {t.key: t for t in trains}
@@ -332,8 +349,6 @@ async def check_all(context: ContextTypes.DEFAULT_TYPE) -> None:
                     log.warning("Xabar yuborilmadi %s: %s", s["user_id"], e)
             if seats != prev:
                 storage.update_seats(s["id"], seats)
-
-        await asyncio.sleep(REQUEST_DELAY)
 
 
 async def on_shutdown(app: Application) -> None:
