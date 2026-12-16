@@ -8,6 +8,7 @@ import asyncio
 import html
 import logging
 import os
+import random
 from collections import defaultdict
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -27,18 +28,22 @@ from telegram.ext import (
 )
 
 import storage
-from railway_api import SITE_URL, ApiError, BlockedError, RailwayClient, Train
+from railway_api import SITE_URL, ApiError, BlockedError, NetworkError, RailwayClient, Train
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("bot")
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "90"))       # soniya
+CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "300"))      # soniya
 REQUEST_DELAY = float(os.getenv("REQUEST_DELAY", "3"))         # so'rovlar orasidagi pauza
-MIN_GAP = float(os.getenv("MIN_GAP", "5"))                     # saytga so'rovlar orasidagi eng kam pauza
-BLOCK_PAUSE = int(os.getenv("BLOCK_PAUSE", "600"))             # bloklansa necha soniya kutish
+MIN_GAP = float(os.getenv("MIN_GAP", "20"))                    # saytga so'rovlar orasidagi eng kam pauza
+BLOCK_PAUSE = int(os.getenv("BLOCK_PAUSE", "1800"))            # birinchi blokda necha soniya kutish
+MAX_BLOCK_PAUSE = int(os.getenv("MAX_BLOCK_PAUSE", "14400"))   # eng uzun pauza (4 soat)
+NET_FAILS_AS_BLOCK = 3                                         # ketma-ket shuncha timeout = blok
 blocked_until: datetime | None = None
+block_count = 0          # ketma-ket bloklar soni (har safar pauza 2 barobar uzayadi)
+check_lock = asyncio.Lock()
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or 0)
 TZ = ZoneInfo("Asia/Tashkent")
 
@@ -97,10 +102,46 @@ async def new_watch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     return FROM
 
 
+def is_blocked() -> bool:
+    return bool(blocked_until and datetime.now(TZ) < blocked_until)
+
+
+def blocked_text() -> str:
+    return (f"⏸ Sayt botni vaqtincha bloklagan. Qidiruv {blocked_until.strftime('%H:%M')} dan keyin "
+            f"ishlaydi. Kuzatuvlaringiz saqlanib turibdi.")
+
+
+async def register_block(context, reason: str) -> None:
+    """Blokni qayd qiladi: pauza har safar 2 barobar uzayadi, adminga xabar beradi."""
+    global blocked_until, block_count
+    block_count += 1
+    pause = min(BLOCK_PAUSE * 2 ** (block_count - 1), MAX_BLOCK_PAUSE)
+    blocked_until = datetime.now(TZ) + timedelta(seconds=pause)
+    log.warning("Sayt blokladi (%s). %s-marta. %s gacha to'xtatildi",
+                reason, block_count, blocked_until.strftime("%H:%M"))
+    if ADMIN_ID:
+        try:
+            await context.bot.send_message(
+                ADMIN_ID,
+                f"⚠️ Sayt botni blokladi ({reason}).\n"
+                f"Saytga so'rov yuborish {pause // 60} daqiqaga to'xtatildi "
+                f"({blocked_until.strftime('%H:%M')} gacha).",
+            )
+        except Exception:
+            pass
+
+
 async def _ask_station(update: Update, context: ContextTypes.DEFAULT_TYPE, key: str) -> bool:
     query = update.message.text.strip()
+    if is_blocked():
+        await update.message.reply_text(blocked_text())
+        return False
     try:
         stations = await api.search_stations(query)
+    except BlockedError as e:
+        await register_block(context, str(e))
+        await update.message.reply_text(blocked_text())
+        return False
     except Exception as e:
         log.warning("Bekat qidirishda xato: %s", e)
         await update.message.reply_text("⚠️ Sayt javob bermadi. Birozdan keyin qayta yozing.")
@@ -162,9 +203,16 @@ async def to_pick(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 async def _show_trains(message, context: ContextTypes.DEFAULT_TYPE, date_iso: str) -> int:
     ud = context.user_data
     ud["date"] = date_iso
+    if is_blocked():
+        await message.reply_text(blocked_text(), reply_markup=date_keyboard())
+        return DATE
     wait = await message.reply_text("🔎 Poyezdlar qidirilmoqda...")
     try:
         trains = await api.get_trains(ud["from"]["code"], ud["to"]["code"], date_iso)
+    except BlockedError as e:
+        await register_block(context, str(e))
+        await wait.edit_text(blocked_text(), reply_markup=date_keyboard())
+        return DATE
     except Exception as e:
         log.warning("Poyezd qidirishda xato: %s", e)
         await wait.edit_text("⚠️ Sayt javob bermadi. Sanani qayta tanlang.", reply_markup=date_keyboard())
@@ -276,9 +324,16 @@ def _departure_dt(s: dict) -> datetime | None:
 
 
 async def check_all(context: ContextTypes.DEFAULT_TYPE) -> None:
-    global blocked_until
-    if blocked_until and datetime.now(TZ) < blocked_until:
+    if is_blocked():
         return  # sayt bloklagan, kutyapmiz
+    if check_lock.locked():
+        return  # oldingi tekshiruv hali tugamagan
+    async with check_lock:
+        await _check_all(context)
+
+
+async def _check_all(context: ContextTypes.DEFAULT_TYPE) -> None:
+    global block_count
     subs = storage.all_subs()
     if not subs:
         return
@@ -303,24 +358,36 @@ async def check_all(context: ContextTypes.DEFAULT_TYPE) -> None:
     # So'rovlarni CHECK_INTERVAL davomida teng taqsimlash (lekin MIN_GAP dan tez emas)
     gap = max(MIN_GAP, REQUEST_DELAY, CHECK_INTERVAL * 0.8 / max(len(groups), 1))
 
+    net_fails = 0
+    ok_any = False
     for n, ((frm, to, date), group) in enumerate(groups.items()):
         if n > 0:
-            await asyncio.sleep(gap)
+            # Bir xil ritmda emas — tasodifiy farq bilan
+            await asyncio.sleep(gap * random.uniform(0.8, 1.4))
+        if is_blocked():
+            return
         try:
             trains = await api.get_trains(frm, to, date)
         except BlockedError as e:
-            blocked_until = datetime.now(TZ) + timedelta(seconds=BLOCK_PAUSE)
-            log.warning("Sayt blokladi: %s — %s gacha to'xtatildi", e, blocked_until.strftime("%H:%M"))
-            if ADMIN_ID:
-                try:
-                    await context.bot.send_message(
-                        ADMIN_ID, f"⚠️ Sayt botni vaqtincha blokladi. {BLOCK_PAUSE // 60} daqiqa kutamiz.")
-                except Exception:
-                    pass
+            await register_block(context, str(e))
             return
+        except NetworkError as e:
+            net_fails += 1
+            log.warning("Sayt javob bermadi %s→%s %s: %s (%s-marta)", frm, to, date, e, net_fails)
+            if net_fails >= NET_FAILS_AS_BLOCK:
+                await register_block(context, f"{net_fails} ta so'rov javobsiz qoldi")
+                return
+            continue
         except Exception as e:
             log.warning("Tekshirishda xato %s→%s %s: %s", frm, to, date, e)
             continue
+
+        net_fails = 0
+        if not ok_any:
+            ok_any = True
+            if block_count:
+                log.info("Sayt yana javob beryapti, blok hisoblagichi nolga qaytarildi")
+                block_count = 0
 
         by_key = {t.key: t for t in trains}
         for s in group:
