@@ -239,16 +239,31 @@ async def _show_trains(message, context: ContextTypes.DEFAULT_TYPE, date_iso: st
         return DATE
 
     ud["trains"] = trains
-    kb = []
-    for i, t in enumerate(trains):
-        seats = f"✅ {t.free_seats} joy" if t.free_seats else "❌ joy yo'q"
-        kb.append([Btn(f"{t.dep_time}  {t.number} {t.brand} — {seats}", callback_data=f"train:{i}")])
-    d = datetime.fromisoformat(date_iso).strftime("%d.%m.%Y")
-    await wait.edit_text(
-        f"<b>{ud['from']['name']} → {ud['to']['name']}</b>, {d}\n\nQaysi reysni kuzatay?",
-        parse_mode=ParseMode.HTML, reply_markup=Kb(kb),
-    )
+    ud["picked"] = []
+    await wait.edit_text(trains_header(ud), parse_mode=ParseMode.HTML, reply_markup=trains_keyboard(ud))
     return TRAIN
+
+
+def trains_header(ud: dict) -> str:
+    d = datetime.fromisoformat(ud["date"]).strftime("%d.%m.%Y")
+    n = len(ud.get("picked") or [])
+    return (f"<b>{html.escape(ud['from']['name'], quote=False)} → {html.escape(ud['to']['name'], quote=False)}</b>, {d}\n\n"
+            f"Qaysi reyslarni kuzatay? Bir nechtasini belgilashingiz mumkin — "
+            f"qaysi birida joy chiqsa, xabar beraman.\n\nTanlangan: <b>{n}</b> ta")
+
+
+def trains_keyboard(ud: dict) -> Kb:
+    picked = set(ud.get("picked") or [])
+    kb = []
+    for i, t in enumerate(ud["trains"]):
+        mark = "☑️" if i in picked else "⬜️"
+        seats = f"{t.free_seats} joy" if t.free_seats else "joy yo'q"
+        kb.append([Btn(f"{mark} {t.dep_time}  {t.number} {t.brand} — {seats}", callback_data=f"train:{i}")])
+    all_on = len(picked) == len(ud["trains"])
+    kb.append([Btn("◻️ Hammasini olib tashlash" if all_on else "✅ Hammasini belgilash", callback_data="tall")])
+    if picked:
+        kb.append([Btn(f"▶️ Kuzatishni boshlash ({len(picked)} ta)", callback_data="tdone")])
+    return Kb(kb)
 
 
 async def date_pick(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -270,30 +285,91 @@ async def date_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 
 
 async def train_pick(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Reysni belgilash / belgini olib tashlash."""
     q = update.callback_query
     await q.answer()
     ud = context.user_data
-    t: Train = ud["trains"][int(q.data.split(":")[1])]
-    sub = storage.add_sub({
-        "user_id": q.from_user.id,
-        "from_code": ud["from"]["code"], "from_name": ud["from"]["name"],
-        "to_code": ud["to"]["code"], "to_name": ud["to"]["name"],
-        "date": ud["date"],
-        "train_key": t.key, "train_number": t.number, "brand": t.brand,
-        "departure": t.departure,
-        "last_seats": t.free_seats,
-    })
-    if sub is None:
-        await q.edit_message_text("Bu reys allaqachon kuzatuvda ✅", reply_markup=MAIN_KB)
+    if "trains" not in ud:
+        await q.edit_message_text("Ro'yxat eskirgan, qaytadan boshlang.", reply_markup=MAIN_KB)
+        return ConversationHandler.END
+    picked = ud.setdefault("picked", [])
+    if q.data == "tall":
+        picked[:] = [] if len(picked) == len(ud["trains"]) else list(range(len(ud["trains"])))
+    else:
+        i = int(q.data.split(":")[1])
+        if i in picked:
+            picked.remove(i)
+        else:
+            picked.append(i)
+    await q.edit_message_text(trains_header(ud), parse_mode=ParseMode.HTML, reply_markup=trains_keyboard(ud))
+    return TRAIN
+
+
+async def trains_done(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Belgilangan barcha reyslarni kuzatuvga qo'shadi."""
+    q = update.callback_query
+    await q.answer()
+    ud = context.user_data
+    picked = sorted(ud.get("picked") or [])
+    if "trains" not in ud or not picked:
+        await q.edit_message_text("Hech qaysi reys tanlanmadi.", reply_markup=MAIN_KB)
         return ConversationHandler.END
 
-    note = ("Hozir joy yo'q. Kimdir biletini qaytarsa — darhol xabar beraman 🔔"
-            if not t.free_seats else
-            "Hozir joy bor, lekin kuzatib turaman: yangi joy qo'shilsa xabar beraman 🔔")
-    await q.edit_message_text(f"✅ <b>Kuzatuv boshlandi</b>\n\n{train_text(t)}\n\n{note}",
-                              parse_mode=ParseMode.HTML, reply_markup=MAIN_KB)
+    added, existed = [], 0
+    for i in picked:
+        t: Train = ud["trains"][i]
+        sub = storage.add_sub({
+            "user_id": q.from_user.id,
+            "from_code": ud["from"]["code"], "from_name": ud["from"]["name"],
+            "to_code": ud["to"]["code"], "to_name": ud["to"]["name"],
+            "date": ud["date"],
+            "train_key": t.key, "train_number": t.number, "brand": t.brand,
+            "departure": t.departure,
+            "last_seats": t.free_seats,
+        })
+        if sub is None:
+            existed += 1
+        else:
+            added.append(t)
+
+    d = datetime.fromisoformat(ud["date"]).strftime("%d.%m.%Y")
+    lines = [f"✅ <b>Kuzatuv boshlandi</b> — {d}\n"]
+    for t in added:
+        seats = f"hozir {t.free_seats} joy bor" if t.free_seats else "hozir joy yo'q"
+        lines.append(f"🚆 {t.dep_time}  {html.escape(t.number, quote=False)} {html.escape(t.brand, quote=False)} — {seats}")
+    if not added:
+        lines = [f"ℹ️ Tanlangan reyslar ({d}) allaqachon kuzatuvda."]
+    else:
+        if existed:
+            lines.append(f"\n({existed} ta reys oldindan kuzatuvda edi)")
+        lines.append("\nQaysi birida joy chiqsa — darhol xabar beraman 🔔")
+
+    # Shu yo'nalishda boshqa sanani tez qo'shish uchun yo'nalishni eslab qolamiz
+    route = {"from": ud["from"], "to": ud["to"]}
     ud.clear()
+    ud["last_route"] = route
+    kb = Kb([[Btn("📅 Shu yo'nalishda boshqa sana qo'shish", callback_data="moredate")]]
+            + list(MAIN_KB.inline_keyboard))
+    await q.edit_message_text("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=kb)
     return ConversationHandler.END
+
+
+async def more_date(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Oxirgi yo'nalish uchun yangi sana tanlash."""
+    q = update.callback_query
+    await q.answer()
+    ud = context.user_data
+    route = ud.get("last_route")
+    if not route:
+        await q.edit_message_text("Yo'nalish topilmadi, qaytadan boshlang.", reply_markup=MAIN_KB)
+        return ConversationHandler.END
+    ud["from"], ud["to"] = route["from"], route["to"]
+    await q.edit_message_text(
+        f"<b>{html.escape(route['from']['name'], quote=False)} → {html.escape(route['to']['name'], quote=False)}</b>\n\n"
+        f"Qaysi sana? (yoki o'zingiz yozing: 25.12.2026)",
+        parse_mode=ParseMode.HTML, reply_markup=date_keyboard(),
+    )
+    return DATE
 
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -562,6 +638,7 @@ def main() -> None:
         entry_points=[
             CallbackQueryHandler(new_watch, pattern="^new$"),
             CommandHandler("new", new_watch),
+            CallbackQueryHandler(more_date, pattern="^moredate$"),
         ],
         states={
             FROM: [
@@ -576,7 +653,10 @@ def main() -> None:
                 MessageHandler(filters.TEXT & ~filters.COMMAND, date_text),
                 CallbackQueryHandler(date_pick, pattern=r"^date:"),
             ],
-            TRAIN: [CallbackQueryHandler(train_pick, pattern=r"^train:\d+$")],
+            TRAIN: [
+                CallbackQueryHandler(train_pick, pattern=r"^(train:\d+|tall)$"),
+                CallbackQueryHandler(trains_done, pattern=r"^tdone$"),
+            ],
         },
         fallbacks=[
             CommandHandler("cancel", cancel),
