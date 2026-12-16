@@ -43,6 +43,10 @@ class ApiError(Exception):
     pass
 
 
+class NetworkError(Exception):
+    """Sayt javob bermadi (timeout / ulanib bo'lmadi)."""
+
+
 @dataclass
 class Car:
     type: str          # O'rindiqli, Plaskartli, Kupe, SV ...
@@ -94,8 +98,14 @@ class RailwayClient:
 
     async def _post(self, path: str, body: dict) -> dict:
         for attempt in range(2):
-            r = await self._client.post(path, json=body)
-            if r.status_code in (401, 403, 419) and attempt == 0:
+            try:
+                r = await self._client.post(path, json=body)
+            except (httpx.TimeoutException, httpx.NetworkError) as e:
+                raise NetworkError(f"{path}: {type(e).__name__}") from e
+            # 403 / 429 — sayt IP'ni bloklagan. Qayta urinish blokni uzaytiradi.
+            if r.status_code in (403, 429):
+                raise BlockedError(f"HTTP {r.status_code}")
+            if r.status_code in (401, 419) and attempt == 0:
                 await self._refresh_csrf()
                 continue
             break
