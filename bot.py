@@ -6,6 +6,7 @@ eticket.uzrailpass.uz ni tekshiradi va reysda bo'sh joy paydo bo'lsa xabar yubor
 
 import asyncio
 import html
+import json
 import logging
 import os
 import random
@@ -44,6 +45,22 @@ NET_FAILS_AS_BLOCK = 3                                         # ketma-ket shunc
 blocked_until: datetime | None = None
 block_count = 0          # ketma-ket bloklar soni (har safar pauza 2 barobar uzayadi)
 check_lock = asyncio.Lock()
+
+# Tungi tanaffus: shu soatlar oralig'ida saytga so'rov yuborilmaydi
+QUIET_START = int(os.getenv("QUIET_START", "23"))   # 23:00 dan
+QUIET_END = int(os.getenv("QUIET_END", "7"))        # 07:00 gacha
+
+# Sana qanchalik uzoq bo'lsa, shunchalik kam tekshiriladi: (kungacha, daqiqa)
+DISTANCE_TIERS = [(1, 5), (3, 10), (7, 20), (10_000, 30)]
+
+# "Issiq" vaqtlar — bilet/vagon qo'shiladigan payt. Shu oraliqda hamma reys tez tekshiriladi.
+HOT_WINDOW_MIN = int(os.getenv("HOT_WINDOW_MIN", "20"))  # issiq vaqtdan ±20 daqiqa
+HOT_MIN_COUNT = int(os.getenv("HOT_MIN_COUNT", "2"))     # vaqt nechta turli kunda takrorlansa "issiq" bo'ladi
+# Qo'lda berilgan issiq vaqtlar, masalan: HOT_TIMES=08:00,12:30
+HOT_TIMES = [t.strip() for t in os.getenv("HOT_TIMES", "").split(",") if t.strip()]
+HOT_FILE = storage.DATA_DIR / "hot_times.json"
+
+last_checked: dict[tuple, datetime] = {}   # (from, to, date) -> oxirgi tekshiruv vaqti
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or 0)
 TZ = ZoneInfo("Asia/Tashkent")
 
@@ -314,6 +331,26 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(f"Faol kuzatuvlar: {len(subs)}\nFoydalanuvchilar: {users}")
 
 
+async def hot_times_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Bilet qo'shilgan vaqtlar statistikasi (faqat admin)."""
+    if update.effective_user.id != ADMIN_ID:
+        return
+    data = _load_hot()
+    lines = ["🕒 <b>Bilet qo'shilgan vaqtlar</b> (10 daqiqalik bo'laklar)\n"]
+    if data:
+        for slot, days in sorted(data.items(), key=lambda x: (-len(x[1]), x[0]))[:20]:
+            mark = " 🔥" if len(days) >= HOT_MIN_COUNT else ""
+            lines.append(f"{slot} — {len(days)} xil kunda{mark}")
+    else:
+        lines.append("Hali ma'lumot yo'q.")
+    if HOT_TIMES:
+        lines.append(f"\nQo'lda berilgan: {', '.join(HOT_TIMES)}")
+    lines.append(f"\n🔥 belgili vaqtlarda (±{HOT_WINDOW_MIN} daqiqa) barcha reyslar har "
+                 f"{CHECK_INTERVAL // 60} daqiqada tekshiriladi.")
+    lines.append(f"🌙 {QUIET_START:02d}:00–{QUIET_END:02d}:00 oralig'ida tekshiruv yo'q.")
+    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
 # ───────────────────────── Kuzatuv (fon jarayoni) ─────────────────────────
 
 def _departure_dt(s: dict) -> datetime | None:
@@ -323,9 +360,89 @@ def _departure_dt(s: dict) -> datetime | None:
         return None
 
 
+# ───────────────────────── Tekshiruv jadvali ─────────────────────────
+
+def is_quiet(now: datetime) -> bool:
+    h = now.hour
+    if QUIET_START > QUIET_END:          # 23 → 7 (yarim tundan o'tadi)
+        return h >= QUIET_START or h < QUIET_END
+    return QUIET_START <= h < QUIET_END
+
+
+def _load_hot() -> dict[str, list[str]]:
+    """{"08:10": ["2026-12-16", "2026-12-17"], ...} — qaysi kunlarda shu vaqtda bilet qo'shilgan."""
+    try:
+        data = json.loads(HOT_FILE.read_text(encoding="utf-8"))
+        return {k: v for k, v in data.items() if isinstance(v, list)}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def record_hot_time(now: datetime) -> None:
+    """Bilet qo'shilgan vaqtni 10 daqiqalik bo'lak sifatida eslab qoladi (masalan 08:10).
+    Bir kunda bir bo'lak bir marta hisoblanadi — "issiq" bo'lishi uchun turli kunlarda takrorlanishi kerak."""
+    slot = f"{now.hour:02d}:{now.minute // 10 * 10:02d}"
+    day = now.date().isoformat()
+    data = _load_hot()
+    days = data.setdefault(slot, [])
+    if day in days:
+        return
+    days.append(day)
+    data[slot] = days[-30:]  # oxirgi 30 kun yetarli
+    try:
+        storage.DATA_DIR.mkdir(parents=True, exist_ok=True)
+        HOT_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    except OSError as e:
+        log.warning("Issiq vaqtni saqlab bo'lmadi: %s", e)
+    log.info("Bilet qo'shilgan vaqt eslab qolindi: %s (%s xil kunda)", slot, len(data[slot]))
+
+
+def hot_slots() -> list[str]:
+    learned = [k for k, v in _load_hot().items() if len(v) >= HOT_MIN_COUNT]
+    return sorted(set(learned) | set(HOT_TIMES))
+
+
+def in_hot_window(now: datetime) -> bool:
+    cur = now.hour * 60 + now.minute
+    for t in hot_slots():
+        try:
+            h, m = map(int, t.split(":"))
+        except ValueError:
+            continue
+        diff = abs(cur - (h * 60 + m))
+        if min(diff, 1440 - diff) <= HOT_WINDOW_MIN:
+            return True
+    return False
+
+
+def interval_for(date_iso: str, now: datetime, hot: bool) -> timedelta:
+    """Reys sanasigacha qancha qolganiga qarab tekshiruv oralig'i."""
+    base = timedelta(seconds=CHECK_INTERVAL)
+    if hot:
+        return base
+    try:
+        days = (datetime.fromisoformat(date_iso).date() - now.date()).days
+    except ValueError:
+        return base
+    for max_days, minutes in DISTANCE_TIERS:
+        if days <= max_days:
+            return max(base, timedelta(minutes=minutes))
+    return base
+
+
+def is_due(key: tuple, now: datetime, hot: bool) -> bool:
+    last = last_checked.get(key)
+    if last is None:
+        return True
+    # 30 soniya zaxira: job har CHECK_INTERVAL da ishlaydi, kichik kechikish tekshiruvni o'tkazib yubormasin
+    return now - last >= interval_for(key[2], now, hot) - timedelta(seconds=30)
+
+
 async def check_all(context: ContextTypes.DEFAULT_TYPE) -> None:
     if is_blocked():
         return  # sayt bloklagan, kutyapmiz
+    if is_quiet(datetime.now(TZ)):
+        return  # tungi tanaffus
     if check_lock.locked():
         return  # oldingi tekshiruv hali tugamagan
     async with check_lock:
@@ -355,6 +472,16 @@ async def _check_all(context: ContextTypes.DEFAULT_TYPE) -> None:
     for s in subs:
         groups[(s["from_code"], s["to_code"], s["date"])].append(s)
 
+    # Faqat vaqti kelgan guruhlar (uzoq sanalar kamroq, issiq vaqtda hammasi)
+    hot = in_hot_window(now)
+    groups = {k: v for k, v in groups.items() if is_due(k, now, hot)}
+    for k in list(last_checked):
+        if k not in {(x["from_code"], x["to_code"], x["date"]) for x in subs}:
+            last_checked.pop(k, None)
+    if not groups:
+        return
+    log.info("Tekshiruv: %s ta yo'nalish%s", len(groups), " (issiq vaqt)" if hot else "")
+
     # So'rovlarni CHECK_INTERVAL davomida teng taqsimlash (lekin MIN_GAP dan tez emas)
     gap = max(MIN_GAP, REQUEST_DELAY, CHECK_INTERVAL * 0.8 / max(len(groups), 1))
 
@@ -383,6 +510,7 @@ async def _check_all(context: ContextTypes.DEFAULT_TYPE) -> None:
             continue
 
         net_fails = 0
+        last_checked[(frm, to, date)] = datetime.now(TZ)
         if not ok_any:
             ok_any = True
             if block_count:
@@ -390,6 +518,7 @@ async def _check_all(context: ContextTypes.DEFAULT_TYPE) -> None:
                 block_count = 0
 
         by_key = {t.key: t for t in trains}
+        seats_added = False
         for s in group:
             t = by_key.get(s["train_key"])
             if t is None:
@@ -397,6 +526,7 @@ async def _check_all(context: ContextTypes.DEFAULT_TYPE) -> None:
             seats = t.free_seats
             prev = int(s.get("last_seats") or 0)
             if seats > prev:
+                seats_added = True
                 text = (
                     f"🎫 <b>BILET QO'SHILDI!</b>\n\n"
                     f"{html.escape(s['from_name'], quote=False)} → {html.escape(s['to_name'], quote=False)}\n{train_text(t)}\n\n"
@@ -416,6 +546,9 @@ async def _check_all(context: ContextTypes.DEFAULT_TYPE) -> None:
                     log.warning("Xabar yuborilmadi %s: %s", s["user_id"], e)
             if seats != prev:
                 storage.update_seats(s["id"], seats)
+
+        if seats_added:
+            record_hot_time(datetime.now(TZ))
 
 
 async def on_shutdown(app: Application) -> None:
@@ -459,6 +592,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(my_list, pattern="^list$"))
     app.add_handler(CallbackQueryHandler(delete_sub, pattern=r"^del:"))
     app.add_handler(CommandHandler("stats", stats))
+    app.add_handler(CommandHandler("vaqtlar", hot_times_cmd))
 
     app.job_queue.run_repeating(check_all, interval=CHECK_INTERVAL, first=10)
     log.info("Bot ishga tushdi. Tekshiruv oralig'i: %s s", CHECK_INTERVAL)
