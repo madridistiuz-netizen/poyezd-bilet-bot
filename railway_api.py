@@ -11,6 +11,7 @@ Joyi qolmagan poyezdlarda "cars" ro'yxati bo'sh ([]) keladi.
 """
 
 import logging
+import os
 from dataclasses import dataclass, field
 
 import httpx
@@ -79,8 +80,12 @@ class Train:
 
 class RailwayClient:
     def __init__(self) -> None:
+        # Ixtiyoriy: PROXY_URL=http://user:parol@host:port — so'rovlar shu proxy orqali ketadi
+        proxy = os.getenv("PROXY_URL") or None
+        if proxy:
+            log.info("Saytga so'rovlar proxy orqali yuboriladi")
         self._client = httpx.AsyncClient(
-            base_url=BASE_URL, headers=HEADERS, timeout=20, follow_redirects=True
+            base_url=BASE_URL, headers=HEADERS, timeout=20, follow_redirects=True, proxy=proxy
         )
 
     async def close(self) -> None:
