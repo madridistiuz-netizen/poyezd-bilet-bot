@@ -119,6 +119,35 @@ async def new_watch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     return FROM
 
 
+BLOCK_FILE = storage.DATA_DIR / "block_state.json"
+
+
+def _save_block_state() -> None:
+    try:
+        storage.DATA_DIR.mkdir(parents=True, exist_ok=True)
+        BLOCK_FILE.write_text(json.dumps({
+            "blocked_until": blocked_until.isoformat() if blocked_until else None,
+            "block_count": block_count,
+        }), encoding="utf-8")
+    except OSError as e:
+        log.warning("Blok holatini saqlab bo'lmadi: %s", e)
+
+
+def _load_block_state() -> None:
+    """Qayta ishga tushganda blok holatini tiklaydi — hisoblagich nolga qaytmasin."""
+    global blocked_until, block_count
+    try:
+        data = json.loads(BLOCK_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    block_count = int(data.get("block_count") or 0)
+    if data.get("blocked_until"):
+        blocked_until = datetime.fromisoformat(data["blocked_until"])
+    if is_blocked():
+        log.info("Oldingi blok davom etmoqda: %s gacha (%s-marta)",
+                 blocked_until.strftime("%H:%M"), block_count)
+
+
 def is_blocked() -> bool:
     return bool(blocked_until and datetime.now(TZ) < blocked_until)
 
@@ -134,6 +163,7 @@ async def register_block(context, reason: str) -> None:
     block_count += 1
     pause = min(BLOCK_PAUSE * 2 ** (block_count - 1), MAX_BLOCK_PAUSE)
     blocked_until = datetime.now(TZ) + timedelta(seconds=pause)
+    _save_block_state()
     log.warning("Sayt blokladi (%s). %s-marta. %s gacha to'xtatildi",
                 reason, block_count, blocked_until.strftime("%H:%M"))
     if ADMIN_ID:
@@ -592,6 +622,7 @@ async def _check_all(context: ContextTypes.DEFAULT_TYPE) -> None:
             if block_count:
                 log.info("Sayt yana javob beryapti, blok hisoblagichi nolga qaytarildi")
                 block_count = 0
+                _save_block_state()
 
         by_key = {t.key: t for t in trains}
         seats_added = False
@@ -674,6 +705,7 @@ def main() -> None:
     app.add_handler(CommandHandler("stats", stats))
     app.add_handler(CommandHandler("vaqtlar", hot_times_cmd))
 
+    _load_block_state()
     app.job_queue.run_repeating(check_all, interval=CHECK_INTERVAL, first=10)
     log.info("Bot ishga tushdi. Tekshiruv oralig'i: %s s", CHECK_INTERVAL)
     app.run_polling(allowed_updates=Update.ALL_TYPES)
