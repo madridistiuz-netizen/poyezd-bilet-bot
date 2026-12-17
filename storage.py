@@ -61,3 +61,11 @@ def update_seats(sub_id: str, seats: int) -> None:
         if s["id"] == sub_id:
             s["last_seats"] = seats
     _save(subs)
+
+
+def update_sub(sub_id: str, **fields) -> None:
+    subs = _load()
+    for s in subs:
+        if s["id"] == sub_id:
+            s.update(fields)
+    _save(subs)
